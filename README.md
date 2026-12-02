@@ -47,7 +47,7 @@ DLLs and any `runtimes` subdirectory; do not use the `net48` build.
 The public, SDK-free image is published for every `v*` tag:
 
 ```sh
-docker pull ghcr.io/infn-epics/thorlabscct:0.2.10
+docker pull ghcr.io/infn-epics/thorlabscct:0.2.11
 ```
 
 It is the image used in production as well. The SDK is supplied at runtime:
@@ -166,7 +166,7 @@ launcher starts it from the ioc-chart config. The beamline repository needs no
    ```yaml
    iocDefaults:
      thorlabscct:
-       image: ghcr.io/infn-epics/thorlabscct:0.2.10
+       image: ghcr.io/infn-epics/thorlabscct:0.2.11
        sdk_path: /nfs/config/vendor/thorlabs-cct-sdk
    ```
 
@@ -300,6 +300,12 @@ them again, releases the device sessions and exits with code 1, so the pod
 restarts. Set `THORLABSCCT_WATCHDOG_SEC` to change the limit, `0` to only report.
 caproto's "High load … 10 s latency" warnings mean the loop stalled, not that
 the client is slow.
+
+The stalls of cct01 came from pythonnet, which holds the GIL while it reads a
+.NET property: `task.Result` on a pending SDK task stopped every Python thread
+until the task ended, up to the trigger timeout for each hardware-triggered
+acquisition. Since 0.2.11 the backend waits with `Task.Wait()`, a method call
+that releases the GIL, before reading `Result` (`_result()` in `backend.py`).
 
 To see what a running IOC is doing, without stopping it:
 

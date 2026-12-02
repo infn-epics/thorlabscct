@@ -10,4 +10,4 @@ import os as _os
 _os.environ.setdefault("CAPROTO_MAX_SUBSCRIPTION_BACKLOG", "10")
 _os.environ.setdefault("CAPROTO_MAX_TOTAL_SUBSCRIPTION_BACKLOG", "200")
 
-__version__ = "0.2.10"
+__version__ = "0.2.11"

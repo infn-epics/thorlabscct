@@ -197,6 +197,19 @@ class SimulatedCCT:
             raise RuntimeError("spectrometer is not connected")
 
 
+def _result(task):
+    """The result of a .NET ``Task``, waiting without holding the GIL.
+
+    pythonnet holds the GIL while it reads a .NET property, so ``task.Result`` on a pending task stops
+    every Python thread, the asyncio loop that serves Channel Access included, until the task ends: up
+    to the trigger timeout (10 s) for each hardware-triggered acquisition, for good if one never ends
+    (cct01, 0.2.8). ``Task.Wait()`` is a method call, which releases the GIL; ``Result`` is then
+    immediate. A failed or cancelled task raises the same AggregateException from ``Wait()``.
+    """
+    task.Wait()
+    return task.Result
+
+
 class ThorlabsCCT:
     """Adapter for the Thorlabs CCT .NET instrument driver.
 
@@ -260,7 +273,7 @@ class ThorlabsCCT:
         from System.Runtime import GCLargeObjectHeapCompactionMode, GCSettings  # type: ignore
         self._gc = (GC, GCSettings, GCLargeObjectHeapCompactionMode)
         self._token = CancellationTokenSource().Token
-        known = [str(key) for key in self._helper.GetKnownDevicesAsync(self._token).Result]
+        known = [str(key) for key in _result(self._helper.GetKnownDevicesAsync(self._token))]
         if not known:
             self.close()
             raise RuntimeError("no CCT spectrometer was discovered")
@@ -281,7 +294,7 @@ class ThorlabsCCT:
         if self._helper is not None:
             if self.device_id:
                 try:
-                    self._helper.SetSpectrometerDisconnectedByIdAsync(self.device_id, False).Result
+                    _result(self._helper.SetSpectrometerDisconnectedByIdAsync(self.device_id, False))
                 except Exception:
                     log.debug("releasing the device session failed", exc_info=True)
             self._helper.Dispose()
@@ -291,20 +304,20 @@ class ThorlabsCCT:
         """Software reset of the spectrometer hardware (SDK SoftResetAsync). The device is left
         disconnected: the caller reconnects by discovery."""
         try:
-            self._check(self._spectrometer.SoftResetAsync(False, self._token).Result, "reset the spectrometer")
+            self._check(_result(self._spectrometer.SoftResetAsync(False, self._token)), "reset the spectrometer")
         finally:
             self.close()
 
     def set_exposure(self, milliseconds: float) -> None:
-        self._check(self._spectrometer.SetManualExposureAsync(float(milliseconds), self._token).Result,
+        self._check(_result(self._spectrometer.SetManualExposureAsync(float(milliseconds), self._token)),
                     "set exposure")
 
     def set_average(self, frames: int) -> None:
-        self._check(self._spectrometer.SetHwAverageAsync(int(frames), self._token).Result,
+        self._check(_result(self._spectrometer.SetHwAverageAsync(int(frames), self._token)),
                     "set hardware average")
 
     def set_shutter(self, opened: bool) -> None:
-        self._check(self._spectrometer.SetShutterAsync(bool(opened), self._token).Result,
+        self._check(_result(self._spectrometer.SetShutterAsync(bool(opened), self._token)),
                     "set shutter")
         self._shutter_open = bool(opened)
         time.sleep(0.04)
@@ -312,13 +325,13 @@ class ThorlabsCCT:
     def set_input_trigger(self, enabled: bool, single_trigger_average: bool,
                           falling_edge: bool) -> None:
         settings = (bool(enabled), bool(single_trigger_average), bool(falling_edge))
-        self._check(self._spectrometer.SetInputHwTriggerAsync(*settings, self._token).Result,
+        self._check(_result(self._spectrometer.SetInputHwTriggerAsync(*settings, self._token)),
                     "set input hardware trigger")
         self._trigger = settings
 
     def set_output_trigger_delay(self, milliseconds: float) -> None:
-        self._check(self._spectrometer.SetOutputHwTriggerDelayAsync(float(milliseconds),
-                                                                    self._token).Result,
+        self._check(_result(self._spectrometer.SetOutputHwTriggerDelayAsync(float(milliseconds),
+                                                                            self._token)),
                     "set output hardware trigger delay")
 
     def acquire_dark(self) -> None:
@@ -329,7 +342,7 @@ class ThorlabsCCT:
         restore_open = self._shutter_open
         self.set_shutter(False)
         try:
-            self._check(self._spectrometer.UpdateDarkSpectrumAsync(False, self._token).Result,
+            self._check(_result(self._spectrometer.UpdateDarkSpectrumAsync(False, self._token)),
                         "acquire dark spectrum")
         finally:
             self.set_shutter(restore_open)
@@ -345,7 +358,7 @@ class ThorlabsCCT:
             self._acquire_cts, self._aborted = cts, False
         try:
             try:
-                result = self._spectrometer.AcquireSingleSpectrumAsync(cts.Token).Result
+                result = _result(self._spectrometer.AcquireSingleSpectrumAsync(cts.Token))
             except Exception:
                 if cts.IsCancellationRequested:
                     result = None

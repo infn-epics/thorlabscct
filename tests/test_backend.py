@@ -418,3 +418,27 @@ def test_watchdog_limit_from_environment(monkeypatch):
     assert exit_after_from_env() == 0.0
     monkeypatch.setenv("THORLABSCCT_WATCHDOG_SEC", "junk")
     assert exit_after_from_env() == 60.0
+
+
+def test_sdk_tasks_are_awaited_without_holding_the_gil():
+    """Regression (cct01): pythonnet holds the GIL while reading a .NET property, so ``task.Result`` on a
+    pending task froze the CA server for each hardware-triggered acquisition (10 s), or for good."""
+    import inspect
+    import re
+
+    from thorlabscct10_ioc import backend
+
+    calls = []
+
+    class FakeTask:
+        def Wait(self):
+            calls.append("Wait")
+
+        @property
+        def Result(self):
+            calls.append("Result")
+            return 42
+
+    assert backend._result(FakeTask()) == 42 and calls == ["Wait", "Result"]
+    source = inspect.getsource(backend.ThorlabsCCT)
+    assert not re.search(r"\.Result\b", source), "use _result(task), not task.Result"
