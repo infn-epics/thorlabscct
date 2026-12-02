@@ -47,7 +47,7 @@ DLLs and any `runtimes` subdirectory; do not use the `net48` build.
 The public, SDK-free image is published for every `v*` tag:
 
 ```sh
-docker pull ghcr.io/infn-epics/thorlabscct:0.2.8
+docker pull ghcr.io/infn-epics/thorlabscct:0.2.9
 ```
 
 It is the image used in production as well. The SDK is supplied at runtime:
@@ -166,7 +166,7 @@ launcher starts it from the ioc-chart config. The beamline repository needs no
    ```yaml
    iocDefaults:
      thorlabscct:
-       image: ghcr.io/infn-epics/thorlabscct:0.2.8
+       image: ghcr.io/infn-epics/thorlabscct:0.2.9
        sdk_path: /nfs/config/vendor/thorlabs-cct-sdk
    ```
 
@@ -278,6 +278,18 @@ memory with 32 KB spectra. The package sets `CAPROTO_MAX_SUBSCRIPTION_BACKLOG=10
 and `CAPROTO_MAX_TOTAL_SUBSCRIPTION_BACKLOG=200` unless the environment does:
 a slow client gets the latest spectra and older ones are dropped. `Wavelength`
 is published only when it changes.
+
+caproto 1.3.0 shuts its whole server down when a client subscribes to or
+cancels a PV while an update to a slow client is in progress (`RuntimeError:
+deque mutated during iteration`). The IOC patches that loop to run over a copy
+of the subscribers (`caproto_fixes.py`).
+
+### Exit on failure
+
+If the Channel Access server stops for any reason, the process releases the
+device sessions (at most 10 s) and exits with code 1, without waiting for SDK
+calls still in progress, so Kubernetes restarts the pod. SIGTERM exits with
+code 0. Before 0.2.9 a blocked SDK call kept a pod with no CA server `Running`.
 
 ### Hardware trigger
 

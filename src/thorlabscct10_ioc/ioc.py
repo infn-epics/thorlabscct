@@ -10,9 +10,11 @@ import time
 
 import numpy as np
 from caproto import ChannelType
-from caproto.server import PVGroup, pvproperty, run
+from caproto.asyncio.server import start_server
+from caproto.server import PVGroup, pvproperty
 
 from .backend import AcquisitionAborted, CCTBackend, SimulatedCCT, ThorlabsCCT, TriggerTimeout
+from .caproto_fixes import patch_subscription_broadcast
 from .config import DEFAULT_SDK_PATH, ConfigError, DeviceConfig, IOCConfig, load_config
 
 MAX_PIXELS = 4096
@@ -728,12 +730,56 @@ def serve(config: IOCConfig, list_pvs: bool = False) -> None:
     global _SIGTERM_HANDLER
     _SIGTERM_HANDLER = _stop
     signal.signal(signal.SIGTERM, _stop)
+    patch_subscription_broadcast()
+    code = 1
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
     try:
-        run(pvdb, interfaces=config.interfaces, log_pv_names=config.log_pv_names)
+        loop.run_until_complete(
+            start_server(pvdb, interfaces=config.interfaces, log_pv_names=config.log_pv_names))
+        log.error("the Channel Access server stopped")
+    except KeyboardInterrupt:
+        code = 0
+    except Exception:
+        log.exception("the Channel Access server failed")
     finally:
+        _release_and_exit(backends, code)
+
+
+CLOSE_TIMEOUT = 10.0   # s allowed to release the device sessions on the way out
+
+
+def _release_and_exit(backends: list[CCTBackend], code: int) -> None:
+    """Release each device's session, then end the process, whatever is still running.
+
+    The server's tasks, the acquisition workers and their SDK calls in threads are not waited for: a
+    call blocked in the SDK (a hardware-triggered acquisition, a lost device) would keep the process
+    alive with no CA server, and Kubernetes would not restart it (cct01, 0.2.8). A non-zero code makes
+    the pod restart.
+    """
+    import signal
+    import threading
+
+    # A second SIGTERM (or Ctrl-C) must not interrupt the way out.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+    def release():
         for backend in backends:
-            backend.close()
+            try:
+                backend.close()
+            except Exception:
+                log.exception("releasing the device session failed")
         log.info("device sessions released")
+
+    worker = threading.Thread(target=release, name="release", daemon=True)
+    worker.start()
+    worker.join(CLOSE_TIMEOUT)
+    if worker.is_alive():
+        log.error("device sessions not released within %.0f s", CLOSE_TIMEOUT)
+    log.info("exiting with code %d", code)
+    logging.shutdown()
+    os._exit(code)
 
 
 def main(argv: list[str] | None = None) -> None:

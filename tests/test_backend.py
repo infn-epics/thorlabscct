@@ -346,3 +346,35 @@ def test_wavelength_is_published_only_when_it_changes():
         assert len(writes) == 2
 
     asyncio.run(scenario())
+
+
+def test_caproto_broadcast_survives_subscriptions_changing_during_a_send():
+    """Regression (cct01, 0.2.8): a subscription added or cancelled while caproto waited on a send to a
+    slow client raised 'deque mutated during iteration' and shut the CA server down."""
+    import asyncio
+    from collections import defaultdict, deque
+
+    from caproto.server import common
+
+    from thorlabscct10_ioc.caproto_fixes import patch_subscription_broadcast
+
+    patch_subscription_broadcast()
+    patch_subscription_broadcast()                 # idempotent
+
+    class FakeContext:
+        def __init__(self):
+            self.subscriptions = defaultdict(deque)
+            self.subscriptions["spec"].extend(["a", "b", "c"])
+            self.sent = []
+
+        async def _subscription_queue_send(self, sub_spec, sub, **kwargs):
+            self.sent.append(sub)
+            if sub == "a":                         # meanwhile: one client cancels, another subscribes
+                self.subscriptions["spec"].remove("b")
+                self.subscriptions["spec"].append("d")
+            await asyncio.sleep(0)
+
+    ctx = FakeContext()
+    asyncio.run(common.Context._subscription_queue_iteration(ctx, ("spec", "gone"), None, [1.0], 0, None))
+    assert ctx.sent == ["a", "c"]                  # b was cancelled; d gets the next update
+    assert "gone" not in ctx.subscriptions

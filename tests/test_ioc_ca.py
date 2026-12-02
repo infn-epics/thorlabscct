@@ -121,3 +121,22 @@ def test_sigterm_releases_the_device_and_exits(tmp_path):
     proc.send_signal(signal.SIGTERM)
     out, _ = proc.communicate(timeout=10)
     assert "device sessions released" in out
+    assert proc.returncode == 0
+
+
+def test_server_failure_ends_the_process_despite_a_blocked_sdk_call():
+    """Regression (cct01, 0.2.8): the CA server died, an SDK call kept the process alive, the pod
+    stayed Running with nothing serving. The process must exit non-zero so the pod restarts."""
+    code = (
+        "import asyncio, time, thorlabscct10_ioc.ioc as ioc\n"
+        "async def failing(pvdb, **kw):\n"
+        "    asyncio.get_running_loop().run_in_executor(None, time.sleep, 600)   # a call stuck in the SDK\n"
+        "    await asyncio.sleep(0.5)\n"
+        "    raise RuntimeError('deque mutated during iteration')\n"
+        "ioc.start_server = failing\n"
+        "ioc.main(['--simulate', '--prefix', 'FAIL:', '--interfaces', '127.0.0.1'])\n")
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30,
+                          env=dict(os.environ, EPICS_CA_SERVER_PORT=str(_free_port())))
+    assert proc.returncode == 1
+    assert "the Channel Access server failed" in proc.stderr
+    assert "device sessions released" in proc.stderr
