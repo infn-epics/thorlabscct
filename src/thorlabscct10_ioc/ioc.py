@@ -16,6 +16,7 @@ from caproto.server import PVGroup, pvproperty
 from .backend import AcquisitionAborted, CCTBackend, SimulatedCCT, ThorlabsCCT, TriggerTimeout
 from .caproto_fixes import patch_subscription_broadcast
 from .config import DEFAULT_SDK_PATH, ConfigError, DeviceConfig, IOCConfig, load_config
+from .watchdog import LoopWatchdog, enable_thread_dump_signal, exit_after_from_env
 
 MAX_PIXELS = 4096
 MAX_STRING = 39  # EPICS DBR_STRING holds 40 bytes including the terminator
@@ -41,6 +42,7 @@ def _reinstall_sigterm() -> None:
 
     if _SIGTERM_HANDLER is not None and threading.current_thread() is threading.main_thread():
         signal.signal(signal.SIGTERM, _SIGTERM_HANDLER)
+        enable_thread_dump_signal()     # in case the .NET runtime took SIGUSR1 as well
 
 
 def _memory_used_mib() -> float | None:
@@ -731,9 +733,14 @@ def serve(config: IOCConfig, list_pvs: bool = False) -> None:
     _SIGTERM_HANDLER = _stop
     signal.signal(signal.SIGTERM, _stop)
     patch_subscription_broadcast()
+    enable_thread_dump_signal()
     code = 1
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
+
+    def stalled(seconds: float) -> None:     # in the watchdog's thread: the loop, and maybe logging, are stuck
+        _release_and_exit(backends, 1, quiet=True)
+    LoopWatchdog(loop, stalled, exit_after=exit_after_from_env()).start()
     try:
         loop.run_until_complete(
             start_server(pvdb, interfaces=config.interfaces, log_pv_names=config.log_pv_names))
@@ -749,36 +756,48 @@ def serve(config: IOCConfig, list_pvs: bool = False) -> None:
 CLOSE_TIMEOUT = 10.0   # s allowed to release the device sessions on the way out
 
 
-def _release_and_exit(backends: list[CCTBackend], code: int) -> None:
+def _release_and_exit(backends: list[CCTBackend], code: int, quiet: bool = False) -> None:
     """Release each device's session, then end the process, whatever is still running.
 
     The server's tasks, the acquisition workers and their SDK calls in threads are not waited for: a
     call blocked in the SDK (a hardware-triggered acquisition, a lost device) would keep the process
     alive with no CA server, and Kubernetes would not restart it (cct01, 0.2.8). A non-zero code makes
-    the pod restart.
+    the pod restart. ``quiet`` (from the watchdog, while the event loop is stuck) writes to stderr
+    directly instead of through ``logging``, whose lock the stuck thread may hold.
     """
     import signal
+    import sys
     import threading
 
-    # A second SIGTERM (or Ctrl-C) must not interrupt the way out.
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    def say(level: int, message: str) -> None:
+        if not quiet:
+            log.log(level, message)
+            return
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+        os.write(sys.stderr.fileno(),
+                 f"{stamp} {logging.getLevelName(level)} {__name__}: {message}\n".encode())
+
+    if threading.current_thread() is threading.main_thread():
+        # A second SIGTERM (or Ctrl-C) must not interrupt the way out.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
 
     def release():
         for backend in backends:
             try:
                 backend.close()
-            except Exception:
-                log.exception("releasing the device session failed")
-        log.info("device sessions released")
+            except Exception as exc:
+                say(logging.ERROR, f"releasing the device session failed: {exc!r}")
+        say(logging.INFO, "device sessions released")
 
     worker = threading.Thread(target=release, name="release", daemon=True)
     worker.start()
     worker.join(CLOSE_TIMEOUT)
     if worker.is_alive():
-        log.error("device sessions not released within %.0f s", CLOSE_TIMEOUT)
-    log.info("exiting with code %d", code)
-    logging.shutdown()
+        say(logging.ERROR, f"device sessions not released within {CLOSE_TIMEOUT:.0f} s")
+    say(logging.INFO, f"exiting with code {code}")
+    if not quiet:
+        logging.shutdown()
     os._exit(code)
 
 

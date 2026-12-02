@@ -140,3 +140,39 @@ def test_server_failure_ends_the_process_despite_a_blocked_sdk_call():
     assert proc.returncode == 1
     assert "the Channel Access server failed" in proc.stderr
     assert "device sessions released" in proc.stderr
+
+
+def test_a_stuck_event_loop_ends_the_process():
+    """Regression (cct01, 0.2.8): the loop blocked for good, the pod stayed Running and served nothing.
+    The watchdog dumps the stacks and exits non-zero so the pod restarts."""
+    code = (
+        "import time, thorlabscct10_ioc.ioc as ioc\n"
+        "async def stuck(pvdb, **kw):\n"
+        "    time.sleep(600)                 # blocks the event loop\n"
+        "ioc.start_server = stuck\n"
+        "ioc.main(['--simulate', '--prefix', 'STUCK:', '--interfaces', '127.0.0.1'])\n")
+    start = time.monotonic()
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60,
+                          env=dict(os.environ, EPICS_CA_SERVER_PORT=str(_free_port()),
+                                   THORLABSCCT_WATCHDOG_SEC="2"))
+    assert proc.returncode == 1
+    assert time.monotonic() - start < 20
+    assert "event loop stalled" in proc.stderr
+    assert "in stuck" in proc.stderr          # the blocked line is in the dump
+    assert "device sessions released" in proc.stderr
+
+
+def test_sigusr1_dumps_the_thread_stacks():
+    import signal
+
+    proc = subprocess.Popen([sys.executable, "-m", "thorlabscct10_ioc.ioc", "--simulate", "--prefix", "USR:",
+                             "--interfaces", "127.0.0.1"],
+                            env=dict(os.environ, EPICS_CA_SERVER_PORT=str(_free_port())),
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    time.sleep(3)
+    proc.send_signal(signal.SIGUSR1)
+    time.sleep(0.5)
+    proc.send_signal(signal.SIGTERM)
+    out, _ = proc.communicate(timeout=10)
+    assert "Current thread" in out or "Thread 0x" in out
+    assert proc.returncode == 0

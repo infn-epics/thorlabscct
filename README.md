@@ -47,7 +47,7 @@ DLLs and any `runtimes` subdirectory; do not use the `net48` build.
 The public, SDK-free image is published for every `v*` tag:
 
 ```sh
-docker pull ghcr.io/infn-epics/thorlabscct:0.2.9
+docker pull ghcr.io/infn-epics/thorlabscct:0.2.10
 ```
 
 It is the image used in production as well. The SDK is supplied at runtime:
@@ -166,7 +166,7 @@ launcher starts it from the ioc-chart config. The beamline repository needs no
    ```yaml
    iocDefaults:
      thorlabscct:
-       image: ghcr.io/infn-epics/thorlabscct:0.2.9
+       image: ghcr.io/infn-epics/thorlabscct:0.2.10
        sdk_path: /nfs/config/vendor/thorlabs-cct-sdk
    ```
 
@@ -290,6 +290,22 @@ If the Channel Access server stops for any reason, the process releases the
 device sessions (at most 10 s) and exits with code 1, without waiting for SDK
 calls still in progress, so Kubernetes restarts the pod. SIGTERM exits with
 code 0. Before 0.2.9 a blocked SDK call kept a pod with no CA server `Running`.
+
+### Event-loop watchdog and thread dumps
+
+The CA server and the acquisition workers share one asyncio event loop. A thread
+outside it checks that the loop keeps running. A stall over 5 s writes every
+thread's Python stack to the log (the first three times); one over 60 s writes
+them again, releases the device sessions and exits with code 1, so the pod
+restarts. Set `THORLABSCCT_WATCHDOG_SEC` to change the limit, `0` to only report.
+caproto's "High load … 10 s latency" warnings mean the loop stalled, not that
+the client is slow.
+
+To see what a running IOC is doing, without stopping it:
+
+```sh
+kubectl -n sparc exec cct01-0 -- kill -USR1 15   # pid of pyioc-run; stacks go to the pod log
+```
 
 ### Hardware trigger
 

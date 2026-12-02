@@ -378,3 +378,43 @@ def test_caproto_broadcast_survives_subscriptions_changing_during_a_send():
     asyncio.run(common.Context._subscription_queue_iteration(ctx, ("spec", "gone"), None, [1.0], 0, None))
     assert ctx.sent == ["a", "c"]                  # b was cancelled; d gets the next update
     assert "gone" not in ctx.subscriptions
+
+
+def test_watchdog_reports_a_stall_that_recovers_and_exits_on_a_long_one(tmp_path):
+    """Regression (cct01, 0.2.8): the event loop stalled for ~10 s at a time, then for good, unnoticed."""
+    import asyncio
+    import time as _time
+
+    from thorlabscct10_ioc.watchdog import LoopWatchdog
+
+    out = open(tmp_path / "log", "w+")
+    stalls = []
+
+    async def scenario():
+        dog = LoopWatchdog(asyncio.get_running_loop(), stalls.append, exit_after=1.5, warn_after=0.4,
+                           period=0.1, out=out).start()
+        await asyncio.sleep(0.3)
+        _time.sleep(0.8)                     # a stall that recovers: reported with stacks, no exit
+        await asyncio.sleep(0.3)
+        assert dog.stalls == 1 and not stalls
+        _time.sleep(2.0)                     # a stall over the limit
+        await asyncio.sleep(0.1)
+        dog.stop()
+
+    asyncio.run(scenario())
+    out.seek(0)
+    text = out.read()
+    assert len(stalls) == 1 and stalls[0] >= 1.5
+    assert "event loop stalled" in text and "running again" in text
+    assert "scenario" in text                # the stack of the blocked loop thread
+
+
+def test_watchdog_limit_from_environment(monkeypatch):
+    from thorlabscct10_ioc.watchdog import exit_after_from_env
+
+    monkeypatch.delenv("THORLABSCCT_WATCHDOG_SEC", raising=False)
+    assert exit_after_from_env() == 60.0
+    monkeypatch.setenv("THORLABSCCT_WATCHDOG_SEC", "0")
+    assert exit_after_from_env() == 0.0
+    monkeypatch.setenv("THORLABSCCT_WATCHDOG_SEC", "junk")
+    assert exit_after_from_env() == 60.0
